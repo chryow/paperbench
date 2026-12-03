@@ -1,7 +1,8 @@
 /**
  * Pure TypeScript binary metadata inspector & lossless ArrayBuffer scrubber
- * for JPEG (APP1-APP15, EXIF/XMP/IPTC, COM) and PNG (tEXt, zTXt, iTXt, eXIf, tIME),
- * plus WebP chunk inspection. Zero external runtime dependencies.
+ * for JPEG (APP1-APP15 with optional ICC APP2 preservation, COM),
+ * PNG (tEXt, zTXt, iTXt, eXIf, tIME), and WebP (RIFF EXIF/XMP chunks + VP8X flags).
+ * Hardened against malformed/adversarial binaries with strict bounds & loop caps.
  */
 
 export type ImageBinaryFormat = 'JPEG' | 'PNG' | 'WEBP' | 'UNKNOWN';
@@ -11,6 +12,8 @@ export interface MetadataAudit {
   hasGps: boolean;
   gpsSummary: string | null;
   exifApp1Bytes: number;
+  hasIccProfile: boolean;
+  iccProfileBytes: number;
   totalMetadataBytes: number;
   hasCameraOrSoftwareHeaders: boolean;
   exifOrientation: number | null;
@@ -23,8 +26,16 @@ export interface BinaryScrubResult {
   bytes: Uint8Array;
   bytesStripped: number;
   removedSegments: string[];
+  preservedIcc: boolean;
   verifiedClean: boolean;
 }
+
+export interface JpegScrubOptions {
+  preserveIcc?: boolean;
+}
+
+const MAX_IFD_ENTRIES = 512;
+const MAX_SEGMENTS = 4096;
 
 const EXIF_TAG_NAMES: Record<number, string> = {
   0x010f: 'Camera Make',
@@ -43,14 +54,21 @@ const EXIF_TAG_NAMES: Record<number, string> = {
 const PNG_METADATA_CHUNKS = new Set(['tEXt', 'zTXt', 'iTXt', 'eXIf', 'tIME']);
 
 function readAscii(view: DataView, offset: number, maxLen: number): string {
+  if (offset < 0 || offset >= view.byteLength) return '';
   let out = '';
-  const limit = Math.min(view.byteLength, offset + maxLen);
+  const limit = Math.min(view.byteLength, offset + Math.min(maxLen, 512));
   for (let i = offset; i < limit; i += 1) {
     const c = view.getUint8(i);
     if (c === 0) break;
     if (c >= 32 && c <= 126) out += String.fromCharCode(c);
   }
   return out.trim();
+}
+
+function isIccProfileApp2(view: DataView, segOffset: number, segLength: number): boolean {
+  // APP2 ICC header: FF E2 <2-byte len> "ICC_PROFILE\0" (12 bytes)
+  if (segLength < 14 || segOffset + 16 > view.byteLength) return false;
+  return readAscii(view, segOffset + 4, 12) === 'ICC_PROFILE';
 }
 
 function parseIfd(
@@ -60,9 +78,10 @@ function parseIfd(
   littleEndian: boolean
 ): Record<string, string | number> {
   const result: Record<string, string | number> = {};
+  if (ifdOffset < 0) return result;
   const base = tiffStart + ifdOffset;
-  if (base + 2 > view.byteLength) return result;
-  const entryCount = view.getUint16(base, littleEndian);
+  if (base < tiffStart || base + 2 > view.byteLength) return result;
+  const entryCount = Math.min(view.getUint16(base, littleEndian), MAX_IFD_ENTRIES);
 
   for (let i = 0; i < entryCount; i += 1) {
     const pos = base + 2 + i * 12;
@@ -76,8 +95,8 @@ function parseIfd(
 
     if (type === 2 && count > 0) {
       const strPos = count > 4 ? tiffStart + view.getUint32(valField, littleEndian) : valField;
-      if (strPos < view.byteLength) {
-        const text = readAscii(view, strPos, count);
+      if (strPos >= tiffStart && strPos < view.byteLength) {
+        const text = readAscii(view, strPos, Math.min(count, 256));
         if (text) result[name] = text;
       }
     } else if (type === 3 && count >= 1) {
@@ -95,9 +114,10 @@ function parseGpsSummary(
   gpsOffset: number,
   littleEndian: boolean
 ): string | null {
+  if (gpsOffset < 0) return null;
   const base = tiffStart + gpsOffset;
-  if (base + 2 > view.byteLength) return null;
-  const count = view.getUint16(base, littleEndian);
+  if (base < tiffStart || base + 2 > view.byteLength) return null;
+  const count = Math.min(view.getUint16(base, littleEndian), MAX_IFD_ENTRIES);
   if (count === 0) return null;
 
   let latRef = 'N';
@@ -107,10 +127,11 @@ function parseGpsSummary(
 
   const readDms = (entryPos: number): number | null => {
     const valOff = tiffStart + view.getUint32(entryPos + 8, littleEndian);
-    if (valOff + 24 > view.byteLength) return null;
+    if (valOff < tiffStart || valOff + 24 > view.byteLength) return null;
     const d = view.getUint32(valOff, littleEndian) / (view.getUint32(valOff + 4, littleEndian) || 1);
     const m = view.getUint32(valOff + 8, littleEndian) / (view.getUint32(valOff + 12, littleEndian) || 1);
     const s = view.getUint32(valOff + 16, littleEndian) / (view.getUint32(valOff + 20, littleEndian) || 1);
+    if (!Number.isFinite(d) || !Number.isFinite(m) || !Number.isFinite(s)) return null;
     return d + m / 60 + s / 3600;
   };
 
@@ -161,20 +182,24 @@ export function inspectImageMetadata(buffer: ArrayBufferLike): MetadataAudit {
   let hasGps = false;
   let gpsSummary: string | null = null;
   let exifApp1Bytes = 0;
+  let hasIccProfile = false;
+  let iccProfileBytes = 0;
   let totalMetadataBytes = 0;
   let hasCameraOrSoftwareHeaders = false;
   let exifOrientation: number | null = null;
 
   if (format === 'JPEG') {
     let offset = 2;
-    while (offset + 2 <= view.byteLength) {
+    let steps = 0;
+    while (offset + 2 <= view.byteLength && steps < MAX_SEGMENTS) {
+      steps += 1;
       if (view.getUint8(offset) !== 0xff) break;
-      // Skip fill 0xFF bytes
       while (offset + 1 < view.byteLength && view.getUint8(offset + 1) === 0xff) {
         offset += 1;
       }
+      if (offset + 1 >= view.byteLength) break;
       const marker = view.getUint8(offset + 1);
-      if (marker === 0xda || marker === 0xd9) break; // SOS or EOI
+      if (marker === 0xda || marker === 0xd9) break;
       if (marker === 0x01 || (marker >= 0xd0 && marker <= 0xd8)) {
         offset += 2;
         continue;
@@ -185,7 +210,10 @@ export function inspectImageMetadata(buffer: ArrayBufferLike): MetadataAudit {
 
       const totalSegBytes = 2 + segLength;
 
-      if (marker >= 0xe1 && marker <= 0xef) {
+      if (marker === 0xe2 && isIccProfileApp2(view, offset, segLength)) {
+        hasIccProfile = true;
+        iccProfileBytes += totalSegBytes;
+      } else if (marker >= 0xe1 && marker <= 0xef) {
         totalMetadataBytes += totalSegBytes;
         const appNum = marker - 0xe0;
         removedSegments.push(`APP${appNum}`);
@@ -198,38 +226,40 @@ export function inspectImageMetadata(buffer: ArrayBufferLike): MetadataAudit {
             if (tiffStart + 8 <= view.byteLength) {
               const endian = view.getUint16(tiffStart);
               const littleEndian = endian === 0x4949;
-              const firstIfd = view.getUint32(tiffStart + 4, littleEndian);
-              const ifd0 = parseIfd(view, tiffStart, firstIfd, littleEndian);
+              if (endian === 0x4949 || endian === 0x4d4d) {
+                const firstIfd = view.getUint32(tiffStart + 4, littleEndian);
+                const ifd0 = parseIfd(view, tiffStart, firstIfd, littleEndian);
 
-              if (typeof ifd0['Orientation'] === 'number') {
-                exifOrientation = ifd0['Orientation'];
-              }
-
-              for (const [k, v] of Object.entries(ifd0)) {
-                if (k.startsWith('_')) continue;
-                detectedHeaders.push({ key: k, value: String(v) });
-                if (['Camera Make', 'Camera Model', 'Software', 'Artist / Author'].includes(k)) {
-                  hasCameraOrSoftwareHeaders = true;
+                if (typeof ifd0['Orientation'] === 'number') {
+                  exifOrientation = ifd0['Orientation'];
                 }
-              }
 
-              if (typeof ifd0._ExifIFD === 'number') {
-                const sub = parseIfd(view, tiffStart, ifd0._ExifIFD, littleEndian);
-                for (const [k, v] of Object.entries(sub)) {
+                for (const [k, v] of Object.entries(ifd0)) {
                   if (k.startsWith('_')) continue;
                   detectedHeaders.push({ key: k, value: String(v) });
-                  if (k === 'Lens Model' || k === 'Date Taken') {
+                  if (['Camera Make', 'Camera Model', 'Software', 'Artist / Author'].includes(k)) {
                     hasCameraOrSoftwareHeaders = true;
                   }
                 }
-              }
 
-              if (typeof ifd0._GpsIFD === 'number') {
-                const gps = parseGpsSummary(view, tiffStart, ifd0._GpsIFD, littleEndian);
-                if (gps) {
-                  hasGps = true;
-                  gpsSummary = gps;
-                  detectedHeaders.push({ key: 'GPS Coordinates', value: gps });
+                if (typeof ifd0._ExifIFD === 'number') {
+                  const sub = parseIfd(view, tiffStart, ifd0._ExifIFD, littleEndian);
+                  for (const [k, v] of Object.entries(sub)) {
+                    if (k.startsWith('_')) continue;
+                    detectedHeaders.push({ key: k, value: String(v) });
+                    if (k === 'Lens Model' || k === 'Date Taken') {
+                      hasCameraOrSoftwareHeaders = true;
+                    }
+                  }
+                }
+
+                if (typeof ifd0._GpsIFD === 'number') {
+                  const gps = parseGpsSummary(view, tiffStart, ifd0._GpsIFD, littleEndian);
+                  if (gps) {
+                    hasGps = true;
+                    gpsSummary = gps;
+                    detectedHeaders.push({ key: 'GPS Coordinates', value: gps });
+                  }
                 }
               }
             }
@@ -255,13 +285,18 @@ export function inspectImageMetadata(buffer: ArrayBufferLike): MetadataAudit {
     }
   } else if (format === 'PNG') {
     let offset = 8;
-    while (offset + 12 <= view.byteLength) {
+    let steps = 0;
+    while (offset + 12 <= view.byteLength && steps < MAX_SEGMENTS) {
+      steps += 1;
       const length = view.getUint32(offset);
       const chunkType = readAscii(view, offset + 4, 4);
       const chunkTotal = 12 + length;
-      if (offset + chunkTotal > view.byteLength) break;
+      if (chunkTotal < 12 || offset + chunkTotal > view.byteLength) break;
 
-      if (PNG_METADATA_CHUNKS.has(chunkType)) {
+      if (chunkType === 'iCCP') {
+        hasIccProfile = true;
+        iccProfileBytes += chunkTotal;
+      } else if (PNG_METADATA_CHUNKS.has(chunkType)) {
         totalMetadataBytes += chunkTotal;
         removedSegments.push(chunkType);
         if (chunkType === 'eXIf') {
@@ -290,11 +325,18 @@ export function inspectImageMetadata(buffer: ArrayBufferLike): MetadataAudit {
     }
   } else if (format === 'WEBP') {
     let offset = 12;
-    while (offset + 8 <= view.byteLength) {
+    let steps = 0;
+    while (offset + 8 <= view.byteLength && steps < MAX_SEGMENTS) {
+      steps += 1;
       const fourcc = readAscii(view, offset, 4);
       const size = view.getUint32(offset + 4, true);
       const chunkTotal = 8 + size + (size % 2);
-      if (fourcc === 'EXIF' || fourcc === 'XMP ') {
+      if (chunkTotal < 8 || offset + chunkTotal > view.byteLength) break;
+
+      if (fourcc === 'ICCP') {
+        hasIccProfile = true;
+        iccProfileBytes += chunkTotal;
+      } else if (fourcc === 'EXIF' || fourcc === 'XMP' || fourcc === 'XMP ') {
         totalMetadataBytes += chunkTotal;
         removedSegments.push(fourcc.trim());
         if (fourcc === 'EXIF') exifApp1Bytes += chunkTotal;
@@ -310,6 +352,8 @@ export function inspectImageMetadata(buffer: ArrayBufferLike): MetadataAudit {
     hasGps,
     gpsSummary,
     exifApp1Bytes,
+    hasIccProfile,
+    iccProfileBytes,
     totalMetadataBytes,
     hasCameraOrSoftwareHeaders,
     exifOrientation,
@@ -320,21 +364,28 @@ export function inspectImageMetadata(buffer: ArrayBufferLike): MetadataAudit {
 }
 
 /**
- * Losslessly strips APP1-APP15 (EXIF/XMP/IPTC/ICC) and COM segments from a JPEG ArrayBuffer.
- * Preserves SOI (0xFFD8), tables/frames (DQT/DHT/SOF/APP0), SOS (0xFFDA), entropy bitstream, and EOI (0xFFD9).
+ * Losslessly strips APP1-APP15 (EXIF/XMP/IPTC) and COM segments from a JPEG ArrayBuffer.
+ * Optionally preserves APP2 ICC_PROFILE color profiles (default true) so wide-gamut photos do not shift color.
  */
-export function stripJpegMetadataBinary(buffer: ArrayBufferLike): BinaryScrubResult {
+export function stripJpegMetadataBinary(
+  buffer: ArrayBufferLike,
+  options: JpegScrubOptions = {}
+): BinaryScrubResult {
+  const preserveIcc = options.preserveIcc ?? true;
   const src = new Uint8Array(buffer);
   const view = new DataView(buffer);
   if (src.byteLength < 4 || view.getUint16(0) !== 0xffd8) {
     throw new Error('Invalid JPEG file: missing SOI header.');
   }
 
-  const keptParts: Uint8Array[] = [src.subarray(0, 2)]; // SOI
+  const keptParts: Uint8Array[] = [src.subarray(0, 2)];
   const removedSegments: string[] = [];
+  let preservedIcc = false;
   let offset = 2;
+  let steps = 0;
 
-  while (offset + 2 <= src.byteLength) {
+  while (offset + 2 <= src.byteLength && steps < MAX_SEGMENTS) {
+    steps += 1;
     if (src[offset] !== 0xff) {
       keptParts.push(src.subarray(offset));
       break;
@@ -344,21 +395,22 @@ export function stripJpegMetadataBinary(buffer: ArrayBufferLike): BinaryScrubRes
     while (offset + 1 < src.byteLength && src[offset + 1] === 0xff) {
       offset += 1;
     }
+    if (offset + 1 >= src.byteLength) {
+      keptParts.push(src.subarray(markerStart));
+      break;
+    }
     const marker = src[offset + 1];
 
-    // SOS (Start of Scan): copy remaining entropy-coded image data + EOI intact
     if (marker === 0xda) {
       keptParts.push(src.subarray(markerStart));
       break;
     }
 
-    // EOI
     if (marker === 0xd9) {
       keptParts.push(src.subarray(markerStart, offset + 2));
       break;
     }
 
-    // Standalone markers without length field
     if (marker === 0x01 || (marker >= 0xd0 && marker <= 0xd8)) {
       keptParts.push(src.subarray(markerStart, offset + 2));
       offset += 2;
@@ -377,10 +429,14 @@ export function stripJpegMetadataBinary(buffer: ArrayBufferLike): BinaryScrubRes
       break;
     }
 
+    const isIcc = marker === 0xe2 && isIccProfileApp2(view, offset, segLength);
     const isAppMetadata = marker >= 0xe1 && marker <= 0xef;
     const isComment = marker === 0xfe;
 
-    if (isAppMetadata) {
+    if (isIcc && preserveIcc) {
+      preservedIcc = true;
+      keptParts.push(src.subarray(markerStart, segEnd));
+    } else if (isAppMetadata) {
       removedSegments.push(`APP${marker - 0xe0}`);
     } else if (isComment) {
       removedSegments.push('COM');
@@ -404,6 +460,7 @@ export function stripJpegMetadataBinary(buffer: ArrayBufferLike): BinaryScrubRes
     bytes: out,
     bytesStripped: Math.max(0, src.byteLength - out.byteLength),
     removedSegments,
+    preservedIcc,
     verifiedClean: !verify.hasAnyMetadata
   };
 }
@@ -424,18 +481,24 @@ export function stripPngMetadataBinary(buffer: ArrayBufferLike): BinaryScrubResu
 
   const keptParts: Uint8Array[] = [src.subarray(0, 8)];
   const removedSegments: string[] = [];
+  let preservedIcc = false;
   let offset = 8;
+  let steps = 0;
 
-  while (offset + 12 <= src.byteLength) {
+  while (offset + 12 <= src.byteLength && steps < MAX_SEGMENTS) {
+    steps += 1;
     const length = view.getUint32(offset);
     const chunkType = readAscii(view, offset + 4, 4);
     const chunkEnd = offset + 12 + length;
-    if (chunkEnd > src.byteLength) {
+    if (chunkEnd <= offset || chunkEnd > src.byteLength) {
       keptParts.push(src.subarray(offset));
       break;
     }
 
-    if (PNG_METADATA_CHUNKS.has(chunkType)) {
+    if (chunkType === 'iCCP') {
+      preservedIcc = true;
+      keptParts.push(src.subarray(offset, chunkEnd));
+    } else if (PNG_METADATA_CHUNKS.has(chunkType)) {
       removedSegments.push(chunkType);
     } else {
       keptParts.push(src.subarray(offset, chunkEnd));
@@ -458,15 +521,89 @@ export function stripPngMetadataBinary(buffer: ArrayBufferLike): BinaryScrubResu
     bytes: out,
     bytesStripped: Math.max(0, src.byteLength - out.byteLength),
     removedSegments,
+    preservedIcc,
     verifiedClean: !verify.hasAnyMetadata
   };
 }
 
 /**
- * Helper to inject valid APP1 EXIF (camera, software, author, GPS) + COM segments into a JPEG byte stream.
- * Used for unit testing and the in-browser sample specimen generator.
+ * Losslessly strips EXIF and XMP RIFF chunks from a WebP ArrayBuffer, clears VP8X EXIF/XMP flags,
+ * and updates the RIFF container length header with zero pixel re-encoding.
  */
-export function injectSampleExifIntoJpeg(jpegBytes: Uint8Array): Uint8Array {
+export function stripWebpMetadataBinary(buffer: ArrayBufferLike): BinaryScrubResult {
+  const src = new Uint8Array(buffer);
+  const view = new DataView(buffer);
+  if (
+    src.byteLength < 12 ||
+    readAscii(view, 0, 4) !== 'RIFF' ||
+    readAscii(view, 8, 4) !== 'WEBP'
+  ) {
+    throw new Error('Invalid WebP file: missing RIFF/WEBP header.');
+  }
+
+  const keptChunks: Uint8Array[] = [];
+  const removedSegments: string[] = [];
+  let preservedIcc = false;
+  let offset = 12;
+  let steps = 0;
+
+  while (offset + 8 <= src.byteLength && steps < MAX_SEGMENTS) {
+    steps += 1;
+    const fourcc = readAscii(view, offset, 4);
+    const size = view.getUint32(offset + 4, true);
+    const chunkTotal = 8 + size + (size % 2);
+    if (chunkTotal < 8 || offset + chunkTotal > src.byteLength) {
+      keptChunks.push(src.subarray(offset));
+      break;
+    }
+
+    if (fourcc === 'EXIF' || fourcc === 'XMP' || fourcc === 'XMP ') {
+      removedSegments.push(fourcc.trim());
+    } else if (fourcc === 'VP8X' && size >= 10) {
+      // Clone VP8X chunk and clear EXIF (bit 3 = 0x08) and XMP (bit 2 = 0x04) flags
+      const copy = new Uint8Array(src.subarray(offset, offset + chunkTotal));
+      copy[8] = copy[8] & ~0x0c;
+      keptChunks.push(copy);
+    } else {
+      if (fourcc === 'ICCP') preservedIcc = true;
+      keptChunks.push(src.subarray(offset, offset + chunkTotal));
+    }
+
+    offset += chunkTotal;
+  }
+
+  const payloadLen = 4 + keptChunks.reduce((sum, c) => sum + c.byteLength, 0);
+  const out = new Uint8Array(8 + payloadLen);
+  const outView = new DataView(out.buffer);
+
+  // RIFF header: "RIFF" + uint32 LE payload size + "WEBP"
+  out.set([0x52, 0x49, 0x46, 0x46], 0);
+  outView.setUint32(4, payloadLen, true);
+  out.set([0x57, 0x45, 0x42, 0x50], 8);
+
+  let cursor = 12;
+  for (const chunk of keptChunks) {
+    out.set(chunk, cursor);
+    cursor += chunk.byteLength;
+  }
+
+  const verify = inspectImageMetadata(out.buffer);
+  return {
+    bytes: out,
+    bytesStripped: Math.max(0, src.byteLength - out.byteLength),
+    removedSegments,
+    preservedIcc,
+    verifiedClean: !verify.hasAnyMetadata
+  };
+}
+
+/**
+ * Helper to inject valid APP1 EXIF (camera, software, author, GPS) + optional APP2 ICC + COM into JPEG.
+ */
+export function injectSampleExifIntoJpeg(
+  jpegBytes: Uint8Array,
+  includeIccProfile = false
+): Uint8Array {
   if (jpegBytes.byteLength < 4 || jpegBytes[0] !== 0xff || jpegBytes[1] !== 0xd8) {
     return jpegBytes;
   }
@@ -562,7 +699,22 @@ export function injectSampleExifIntoJpeg(jpegBytes: Uint8Array): Uint8Array {
   app1.set([0x45, 0x78, 0x69, 0x66, 0x00, 0x00], 4);
   app1.set(tiff, 10);
 
-  // Also add a COM comment segment
+  const extraSegments: Uint8Array[] = [app1];
+
+  if (includeIccProfile) {
+    const iccHeader = new TextEncoder().encode('ICC_PROFILE\0');
+    const iccBody = new Uint8Array([0x01, 0x01, 0x00, 0x00, 0x00, 0x10]);
+    const iccLen = 2 + iccHeader.length + iccBody.length;
+    const app2 = new Uint8Array(2 + iccLen);
+    const app2Dv = new DataView(app2.buffer);
+    app2[0] = 0xff;
+    app2[1] = 0xe2;
+    app2Dv.setUint16(2, iccLen, false);
+    app2.set(iccHeader, 4);
+    app2.set(iccBody, 4 + iccHeader.length);
+    extraSegments.push(app2);
+  }
+
   const commentText = new TextEncoder().encode('Created on PaperBench Local Device');
   const comLen = 2 + commentText.length;
   const com = new Uint8Array(2 + comLen);
@@ -571,11 +723,16 @@ export function injectSampleExifIntoJpeg(jpegBytes: Uint8Array): Uint8Array {
   com[1] = 0xfe;
   comDv.setUint16(2, comLen, false);
   com.set(commentText, 4);
+  extraSegments.push(com);
 
-  const out = new Uint8Array(jpegBytes.byteLength + app1.byteLength + com.byteLength);
+  const insertedBytes = extraSegments.reduce((s, seg) => s + seg.byteLength, 0);
+  const out = new Uint8Array(jpegBytes.byteLength + insertedBytes);
   out.set(jpegBytes.subarray(0, 2), 0);
-  out.set(app1, 2);
-  out.set(com, 2 + app1.byteLength);
-  out.set(jpegBytes.subarray(2), 2 + app1.byteLength + com.byteLength);
+  let cursor = 2;
+  for (const seg of extraSegments) {
+    out.set(seg, cursor);
+    cursor += seg.byteLength;
+  }
+  out.set(jpegBytes.subarray(2), cursor);
   return out;
 }

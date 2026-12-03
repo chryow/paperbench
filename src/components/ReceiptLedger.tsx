@@ -1,19 +1,51 @@
 import { useState } from 'react';
-import type { ReceiptItem } from '../types.ts';
-import { formatBytes, formatCompressionDelta } from '../lib/format.ts';
+import type { ReceiptItem, ToolId } from '../types.ts';
+import { formatBytes, formatCompressionDelta, sanitizeFilename } from '../lib/format.ts';
 import { downloadBlob, downloadZipBundle } from '../lib/download.ts';
 
 interface ReceiptLedgerProps {
   title?: string;
   items: ReceiptItem[];
   zipFilename?: string;
+  currentTool?: ToolId;
+  onRename?: (id: string, nextFilename: string) => void;
+  onSendToTool?: (target: ToolId, file: File) => void;
   onClear: () => void;
+}
+
+function getHandoffTargets(
+  item: ReceiptItem,
+  currentTool?: ToolId
+): Array<{ tool: ToolId; label: string }> {
+  const lower = item.filename.toLowerCase();
+  const isPdf = item.blob.type === 'application/pdf' || lower.endsWith('.pdf');
+  const isImg =
+    item.blob.type.startsWith('image/') ||
+    lower.endsWith('.png') ||
+    lower.endsWith('.jpg') ||
+    lower.endsWith('.jpeg') ||
+    lower.endsWith('.webp');
+
+  const targets: Array<{ tool: ToolId; label: string }> = [];
+  if (isPdf) {
+    if (currentTool !== 'pdf-compress') targets.push({ tool: 'pdf-compress', label: '→ COMPRESS' });
+    if (currentTool !== 'pdf-organize') targets.push({ tool: 'pdf-organize', label: '→ ORGANIZE' });
+    if (currentTool !== 'exif-strip') targets.push({ tool: 'exif-strip', label: '→ SCRUB' });
+  } else if (isImg) {
+    if (currentTool !== 'exif-strip') targets.push({ tool: 'exif-strip', label: '→ EXIF STRIP' });
+    if (currentTool !== 'image-convert') targets.push({ tool: 'image-convert', label: '→ CONVERT' });
+    if (currentTool !== 'pdf-images') targets.push({ tool: 'pdf-images', label: '→ PDF' });
+  }
+  return targets.slice(0, 2);
 }
 
 export function ReceiptLedger({
   title = 'OUTPUT RECEIPT LEDGER',
   items,
   zipFilename = 'paperbench-export.zip',
+  currentTool,
+  onRename,
+  onSendToTool,
   onClear
 }: ReceiptLedgerProps) {
   const [isZipping, setIsZipping] = useState(false);
@@ -38,14 +70,11 @@ export function ReceiptLedger({
   };
 
   return (
-    <section
-      aria-label={title}
-      className="border border-ink bg-paper"
-    >
+    <section aria-label={title} className="border border-ink bg-paper">
       {/* Receipt Header */}
       <div className="bg-surface border-b border-ink px-4 py-2.5 flex flex-wrap items-center justify-between gap-2">
         <div className="flex items-center gap-2">
-          <span className="inline-block w-2 h-2 bg-stamp" aria-hidden="true" />
+          <span className="text-stamp leading-none text-xs" aria-hidden="true">●</span>
           <h3 className="font-ledger text-xs font-semibold uppercase tracking-widest text-ink">
             {title}
           </h3>
@@ -56,28 +85,42 @@ export function ReceiptLedger({
       </div>
 
       {/* Column Headers */}
-      <div className="hidden sm:grid sm:grid-cols-[minmax(0,1.6fr)_180px_140px_110px] gap-3 px-4 py-2 border-b border-rule bg-paper font-ledger text-[11px] uppercase tracking-wider text-graphite">
-        <span>FILENAME</span>
+      <div className="hidden md:grid md:grid-cols-[minmax(0,1.5fr)_165px_150px_auto] gap-3 px-4 py-2 border-b border-rule bg-paper font-ledger text-[11px] uppercase tracking-wider text-graphite">
+        <span>FILENAME (CLICK TO RENAME)</span>
         <span>BEFORE → AFTER</span>
         <span>DELTA / SUMMARY</span>
-        <span className="text-right">ACTION</span>
+        <span className="text-right">ACTIONS</span>
       </div>
 
       {/* Receipt Rows */}
       <ul className="divide-y divide-rule">
         {items.map((item) => {
           const delta = formatCompressionDelta(item.beforeBytes, item.afterBytes);
+          const handoffs = onSendToTool ? getHandoffTargets(item, currentTool) : [];
           return (
             <li
               key={item.id}
-              className="px-4 py-3 grid grid-cols-1 sm:grid-cols-[minmax(0,1.6fr)_180px_140px_110px] gap-2 sm:gap-3 items-center"
+              className="px-4 py-3 grid grid-cols-1 md:grid-cols-[minmax(0,1.5fr)_165px_150px_auto] gap-2 md:gap-3 items-center"
             >
-              <div className="min-w-0">
-                <p className="font-ledger text-xs font-medium text-ink truncate" title={item.filename}>
-                  {item.filename}
-                </p>
+              <div className="min-w-0 space-y-1">
+                {onRename ? (
+                  <input
+                    type="text"
+                    aria-label={`Edit output filename for ${item.filename}`}
+                    value={item.filename}
+                    onChange={(e) => onRename(item.id, e.target.value)}
+                    onBlur={(e) =>
+                      onRename(item.id, sanitizeFilename(e.target.value, item.filename))
+                    }
+                    className="w-full font-ledger text-xs font-medium text-ink bg-paper border border-transparent hover:border-rule focus:border-ink px-1 py-0.5 -ml-1"
+                  />
+                ) : (
+                  <p className="font-ledger text-xs font-medium text-ink truncate" title={item.filename}>
+                    {item.filename}
+                  </p>
+                )}
                 {item.badge && (
-                  <span className="inline-block mt-1 px-1.5 py-0.5 border border-ink bg-surface font-ledger text-[10px] uppercase tracking-wider text-ink">
+                  <span className="inline-block px-1.5 py-0.5 border border-ink bg-surface font-ledger text-[10px] uppercase tracking-wider text-ink">
                     {item.badge}
                   </span>
                 )}
@@ -99,7 +142,23 @@ export function ReceiptLedger({
                 )}
               </div>
 
-              <div className="sm:text-right">
+              <div className="flex flex-wrap items-center md:justify-end gap-1.5">
+                {handoffs.map((target) => (
+                  <button
+                    key={target.tool}
+                    type="button"
+                    onClick={() => {
+                      const safeName = sanitizeFilename(item.filename, 'paperbench-file');
+                      const file = new File([item.blob], safeName, {
+                        type: item.blob.type || 'application/octet-stream'
+                      });
+                      onSendToTool?.(target.tool, file);
+                    }}
+                    className="font-ledger text-[10px] uppercase tracking-wider px-2 py-1.5 border border-rule bg-surface text-ink hover:border-ink hover:bg-paper cursor-pointer"
+                  >
+                    {target.label}
+                  </button>
+                ))}
                 <button
                   type="button"
                   onClick={() => downloadBlob(item.blob, item.filename)}

@@ -131,8 +131,48 @@ export function stripExtension(filename: string): string {
   return dot > 0 ? filename.slice(0, dot) : filename;
 }
 
+/**
+ * Sanitizes user-supplied or file-derived filenames to prevent path traversal (../),
+ * ZIP Slip entries, control characters, and OS-illegal filename characters.
+ */
+export function sanitizeFilename(raw: string, fallback = 'paperbench-output'): string {
+  const withoutControl = Array.from(raw)
+    .filter((ch) => {
+      const code = ch.charCodeAt(0);
+      return code >= 32 && code !== 127;
+    })
+    .join('');
+
+  const cleaned = withoutControl
+    .trim()
+    .replace(/[/\\]+/g, '-')
+    .replace(/\.\.+/g, '.')
+    .replace(/[<>:"|?*]/g, '')
+    .replace(/^[\s.]+/, '')
+    .replace(/[\s.]+$/, '')
+    .slice(0, 180);
+
+  return cleaned || fallback;
+}
+
 export function yieldToMain(): Promise<void> {
   return new Promise((resolve) => {
     setTimeout(resolve, 0);
   });
+}
+
+export function createAbortError(): Error {
+  const err = new Error('Operation cancelled by user.');
+  err.name = 'AbortError';
+  return err;
+}
+
+export function isAbortError(err: unknown): boolean {
+  return err instanceof Error && err.name === 'AbortError';
+}
+
+export function throwIfAborted(signal?: AbortSignal): void {
+  if (signal?.aborted) {
+    throw createAbortError();
+  }
 }

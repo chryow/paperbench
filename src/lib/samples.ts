@@ -241,7 +241,7 @@ export async function createSpecimenImage(variant: 'plate-a' | 'plate-b' = 'plat
 
   const blob = await canvasToBlob(canvas, 'image/jpeg', 0.96);
   const raw = new Uint8Array(await blob.arrayBuffer());
-  const withExif = injectSampleExifIntoJpeg(raw);
+  const withExif = injectSampleExifIntoJpeg(raw, true);
   const filename = variant === 'plate-b' ? 'specimen-plate-b.jpg' : 'specimen-plate-a.jpg';
   return new File([new Uint8Array(withExif)], filename, { type: 'image/jpeg' });
 }

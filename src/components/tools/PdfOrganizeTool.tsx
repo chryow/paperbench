@@ -2,8 +2,14 @@ import { useCallback, useEffect, useRef, useState } from 'react';
 import { DropZone } from '../DropZone.tsx';
 import { ProgressLedger } from '../ProgressLedger.tsx';
 import { ReceiptLedger } from '../ReceiptLedger.tsx';
-import type { ProgressState, ReceiptItem } from '../../types.ts';
-import { formatBytes, parsePageRange, stripExtension, yieldToMain } from '../../lib/format.ts';
+import type { ProgressState, ReceiptItem, ToolProps } from '../../types.ts';
+import {
+  formatBytes,
+  isAbortError,
+  parsePageRange,
+  stripExtension,
+  yieldToMain
+} from '../../lib/format.ts';
 import { buildZipBlob } from '../../lib/download.ts';
 import {
   EncryptedPdfError,
@@ -11,6 +17,7 @@ import {
   loadUnencryptedPdf,
   openPdfRenderer,
   readFileAsBytes,
+  renderPdfHighResPreviewUrl,
   renderPdfThumbnailBlobUrl,
   splitPlanIntoSinglePagePdfs
 } from '../../lib/pdfEngine.ts';
@@ -33,13 +40,20 @@ interface OrganizedPage {
   selected: boolean;
 }
 
-export function PdfOrganizeTool() {
+interface ZoomState {
+  title: string;
+  url: string | null;
+  loading: boolean;
+}
+
+export function PdfOrganizeTool({ handoff, onConsumeHandoff, onSendToTool }: ToolProps) {
   const [sources, setSources] = useState<PdfSourceRecord[]>([]);
   const [pages, setPages] = useState<OrganizedPage[]>([]);
   const [rangeInput, setRangeInput] = useState('');
   const [rangeError, setRangeError] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
   const [dragIdx, setDragIdx] = useState<number | null>(null);
+  const [zoom, setZoom] = useState<ZoomState | null>(null);
   const [progress, setProgress] = useState<ProgressState>({
     active: false,
     label: '',
@@ -49,19 +63,42 @@ export function PdfOrganizeTool() {
   const [receipts, setReceipts] = useState<ReceiptItem[]>([]);
 
   const thumbUrlsRef = useRef<Set<string>>(new Set());
+  const zoomUrlRef = useRef<string | null>(null);
+  const abortRef = useRef<AbortController | null>(null);
 
   const revokeAllThumbs = useCallback(() => {
-    for (const url of thumbUrlsRef.current) {
-      URL.revokeObjectURL(url);
-    }
+    for (const url of thumbUrlsRef.current) URL.revokeObjectURL(url);
     thumbUrlsRef.current.clear();
+  }, []);
+
+  const closeZoom = useCallback(() => {
+    if (zoomUrlRef.current) {
+      URL.revokeObjectURL(zoomUrlRef.current);
+      zoomUrlRef.current = null;
+    }
+    setZoom(null);
   }, []);
 
   useEffect(() => {
     return () => {
+      abortRef.current?.abort();
       revokeAllThumbs();
+      if (zoomUrlRef.current) URL.revokeObjectURL(zoomUrlRef.current);
     };
   }, [revokeAllThumbs]);
+
+  useEffect(() => {
+    if (!zoom) return;
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') closeZoom();
+    };
+    window.addEventListener('keydown', onKey);
+    return () => window.removeEventListener('keydown', onKey);
+  }, [zoom, closeZoom]);
+
+  const handleAbort = () => {
+    abortRef.current?.abort();
+  };
 
   const handleFiles = useCallback(async (files: File[]) => {
     const pdfFiles = files.filter(
@@ -75,7 +112,11 @@ export function PdfOrganizeTool() {
     setNotice(null);
     setRangeError(null);
 
+    const controller = new AbortController();
+    abortRef.current = controller;
+
     for (const file of pdfFiles) {
+      if (controller.signal.aborted) break;
       try {
         setProgress({
           active: true,
@@ -84,7 +125,6 @@ export function PdfOrganizeTool() {
           total: 0
         });
         const bytes = await readFileAsBytes(file);
-        // Verify unencrypted before rendering
         await loadUnencryptedPdf(bytes, file.name);
 
         const handle = await openPdfRenderer(bytes, file.name);
@@ -100,6 +140,13 @@ export function PdfOrganizeTool() {
         try {
           const total = handle.numPages;
           for (let p = 1; p <= total; p += 1) {
+            if (controller.signal.aborted) {
+              for (const rp of renderedPages) {
+                URL.revokeObjectURL(rp.thumbUrl);
+                thumbUrlsRef.current.delete(rp.thumbUrl);
+              }
+              throw new DOMException('Aborted', 'AbortError');
+            }
             setProgress({
               active: true,
               label: `RENDERING ${file.name.toUpperCase()} · PAGE ${p} / ${total}`,
@@ -126,7 +173,10 @@ export function PdfOrganizeTool() {
         setSources((prev) => [...prev, nextSource]);
         setPages((prev) => [...prev, ...renderedPages]);
       } catch (err) {
-        if (err instanceof EncryptedPdfError) {
+        if (isAbortError(err)) {
+          setNotice('OPERATION CANCELLED: Thumbnail rendering aborted.');
+          break;
+        } else if (err instanceof EncryptedPdfError) {
           setNotice(`ENCRYPTED PDF DETECTED: ${err.message}`);
         } else {
           const msg = err instanceof Error ? err.message : 'Unknown PDF error.';
@@ -135,8 +185,18 @@ export function PdfOrganizeTool() {
       }
     }
 
+    abortRef.current = null;
     setProgress({ active: false, label: '', current: 0, total: 0 });
   }, []);
+
+  useEffect(() => {
+    if (!handoff) return;
+    const f = handoff.file;
+    queueMicrotask(() => {
+      onConsumeHandoff?.();
+      void handleFiles([f]);
+    });
+  }, [handoff, onConsumeHandoff, handleFiles]);
 
   const handleLoadSpecimens = async () => {
     const f1 = await createSpecimenPdf('dossier');
@@ -179,7 +239,54 @@ export function PdfOrganizeTool() {
     setPages((prev) => prev.map((p) => ({ ...p, selected })));
   };
 
+  const rotateSelected = () => {
+    setPages((prev) =>
+      prev.map((p) => (p.selected ? { ...p, rotationDelta: (p.rotationDelta + 90) % 360 } : p))
+    );
+  };
+
+  const deleteSelected = () => {
+    setPages((prev) => {
+      for (const p of prev) {
+        if (p.selected) {
+          URL.revokeObjectURL(p.thumbUrl);
+          thumbUrlsRef.current.delete(p.thumbUrl);
+        }
+      }
+      return prev.filter((p) => !p.selected);
+    });
+  };
+
+  const reverseOrder = () => {
+    setPages((prev) => [...prev].reverse());
+  };
+
+  const openPageZoom = async (page: OrganizedPage, visualIdx: number) => {
+    const src = sources.find((s) => s.id === page.sourceId);
+    if (!src) return;
+    closeZoom();
+    setZoom({
+      title: `SHEET #${visualIdx + 1} · ${page.sourceName} (ORIG P.${page.pageIndex + 1})`,
+      url: null,
+      loading: true
+    });
+    try {
+      const url = await renderPdfHighResPreviewUrl(src.bytes, page.pageIndex, page.rotationDelta);
+      zoomUrlRef.current = url;
+      setZoom({
+        title: `SHEET #${visualIdx + 1} · ${page.sourceName} (ORIG P.${page.pageIndex + 1})`,
+        url,
+        loading: false
+      });
+    } catch {
+      closeZoom();
+      setNotice('Could not render zoomed preview for this page.');
+    }
+  };
+
   const resetWorkspace = () => {
+    abortRef.current?.abort();
+    closeZoom();
     revokeAllThumbs();
     setSources([]);
     setPages([]);
@@ -204,6 +311,8 @@ export function PdfOrganizeTool() {
     }
     setNotice(null);
     setRangeError(null);
+    const controller = new AbortController();
+    abortRef.current = controller;
     try {
       const bytes = await buildPdfFromPagePlan(
         buildSourceMap(),
@@ -218,7 +327,8 @@ export function PdfOrganizeTool() {
             label: `MERGING PAGE ${current} / ${total}`,
             current,
             total
-          })
+          }),
+        controller.signal
       );
       const blob = new Blob([new Uint8Array(bytes)], { type: 'application/pdf' });
       const base = sources.length === 1 ? stripExtension(sources[0].filename) : 'paperbench-merged';
@@ -234,8 +344,10 @@ export function PdfOrganizeTool() {
         ...prev
       ]);
     } catch (err) {
-      setNotice(err instanceof Error ? err.message : 'Failed to build merged PDF.');
+      if (isAbortError(err)) setNotice('OPERATION CANCELLED: Merge aborted.');
+      else setNotice(err instanceof Error ? err.message : 'Failed to build merged PDF.');
     } finally {
+      abortRef.current = null;
       setProgress({ active: false, label: '', current: 0, total: 0 });
     }
   };
@@ -249,6 +361,8 @@ export function PdfOrganizeTool() {
     }
     setRangeError(null);
     const chosen = parsed.indices.map((i) => pages[i]);
+    const controller = new AbortController();
+    abortRef.current = controller;
     try {
       const bytes = await buildPdfFromPagePlan(
         buildSourceMap(),
@@ -263,7 +377,8 @@ export function PdfOrganizeTool() {
             label: `EXTRACTING PAGE ${current} / ${total}`,
             current,
             total
-          })
+          }),
+        controller.signal
       );
       const blob = new Blob([new Uint8Array(bytes)], { type: 'application/pdf' });
       const base = sources.length === 1 ? stripExtension(sources[0].filename) : 'paperbench';
@@ -279,8 +394,10 @@ export function PdfOrganizeTool() {
         ...prev
       ]);
     } catch (err) {
-      setNotice(err instanceof Error ? err.message : 'Failed to extract range.');
+      if (isAbortError(err)) setNotice('OPERATION CANCELLED: Extraction aborted.');
+      else setNotice(err instanceof Error ? err.message : 'Failed to extract range.');
     } finally {
+      abortRef.current = null;
       setProgress({ active: false, label: '', current: 0, total: 0 });
     }
   };
@@ -289,6 +406,8 @@ export function PdfOrganizeTool() {
     if (pages.length === 0) return;
     setNotice(null);
     setRangeError(null);
+    const controller = new AbortController();
+    abortRef.current = controller;
     try {
       const base = sources.length === 1 ? stripExtension(sources[0].filename) : 'paperbench';
       const splitFiles = await splitPlanIntoSinglePagePdfs(
@@ -305,9 +424,10 @@ export function PdfOrganizeTool() {
             label: `SPLITTING PAGE ${current} / ${total}`,
             current,
             total
-          })
+          }),
+        controller.signal
       );
-      setProgress({ active: true, label: 'PACKING .ZIP ARCHIVE', current: 1, total: 1 });
+      setProgress({ active: true, label: 'PACKING .ZIP ARCHIVE', current: 1, total: 1, cancellable: false });
       const zipBlob = await buildZipBlob(
         splitFiles.map((f) => ({ name: f.name, data: f.bytes }))
       );
@@ -324,10 +444,16 @@ export function PdfOrganizeTool() {
         ...prev
       ]);
     } catch (err) {
-      setNotice(err instanceof Error ? err.message : 'Failed to split PDF pages.');
+      if (isAbortError(err)) setNotice('OPERATION CANCELLED: Split aborted.');
+      else setNotice(err instanceof Error ? err.message : 'Failed to split PDF pages.');
     } finally {
+      abortRef.current = null;
       setProgress({ active: false, label: '', current: 0, total: 0 });
     }
+  };
+
+  const renameReceipt = (id: string, nextFilename: string) => {
+    setReceipts((prev) => prev.map((r) => (r.id === id ? { ...r, filename: nextFilename } : r)));
   };
 
   return (
@@ -336,7 +462,7 @@ export function PdfOrganizeTool() {
         <div>
           <h2 className="font-serif font-bold text-2xl text-ink">PDF Organize</h2>
           <p className="text-sm text-graphite mt-0.5">
-            Merge multiple PDFs, drag or nudge pages into order, rotate 90°, extract ranges, or burst every page into a ZIP.
+            Merge multiple PDFs, drag or nudge pages into order, rotate 90°, zoom-inspect sheets, extract ranges, or burst into a ZIP.
           </p>
         </div>
         {pages.length > 0 && (
@@ -356,14 +482,10 @@ export function PdfOrganizeTool() {
           className="border border-stamp bg-surface px-4 py-3 font-ledger text-xs text-ink flex items-start justify-between gap-3"
         >
           <div>
-            <span className="inline-block w-2 h-2 bg-stamp mr-2 align-middle" />
+            <span className="text-stamp mr-2">●</span>
             {notice}
           </div>
-          <button
-            type="button"
-            onClick={() => setNotice(null)}
-            className="underline cursor-pointer shrink-0"
-          >
+          <button type="button" onClick={() => setNotice(null)} className="underline cursor-pointer shrink-0">
             DISMISS
           </button>
         </div>
@@ -381,7 +503,7 @@ export function PdfOrganizeTool() {
         onFiles={handleFiles}
       />
 
-      <ProgressLedger progress={progress} />
+      <ProgressLedger progress={progress} onAbort={handleAbort} />
 
       {pages.length > 0 && (
         <div className="grid grid-cols-1 lg:grid-cols-[minmax(0,1fr)_310px] gap-6 items-start">
@@ -393,7 +515,7 @@ export function PdfOrganizeTool() {
                 {sources.length === 1 ? 'FILE' : 'FILES'} ·{' '}
                 <span className="text-graphite">{formatBytes(totalSourceBytes)}</span>
               </span>
-              <div className="flex items-center gap-2">
+              <div className="flex flex-wrap items-center gap-1.5">
                 <button
                   type="button"
                   onClick={() => setAllSelected(true)}
@@ -407,6 +529,33 @@ export function PdfOrganizeTool() {
                   className="px-2 py-1 border border-ink bg-paper hover:bg-ink hover:text-paper cursor-pointer"
                 >
                   NONE
+                </button>
+                <button
+                  id="organize-rotate-selected"
+                  type="button"
+                  disabled={selectedPages.length === 0}
+                  onClick={rotateSelected}
+                  className="px-2 py-1 border border-ink bg-paper hover:bg-ink hover:text-paper disabled:opacity-35 cursor-pointer"
+                >
+                  ROTATE SEL 90°
+                </button>
+                <button
+                  id="organize-reverse-order"
+                  type="button"
+                  disabled={pages.length < 2}
+                  onClick={reverseOrder}
+                  className="px-2 py-1 border border-ink bg-paper hover:bg-ink hover:text-paper disabled:opacity-35 cursor-pointer"
+                >
+                  REVERSE
+                </button>
+                <button
+                  id="organize-delete-selected"
+                  type="button"
+                  disabled={selectedPages.length === 0}
+                  onClick={deleteSelected}
+                  className="px-2 py-1 border border-ink bg-paper hover:border-stamp hover:text-stamp disabled:opacity-35 cursor-pointer"
+                >
+                  DEL SEL
                 </button>
               </div>
             </div>
@@ -443,12 +592,14 @@ export function PdfOrganizeTool() {
                       />
                       <span className="font-semibold text-ink">#{idx + 1}</span>
                     </label>
-                    <span
-                      className="text-graphite truncate max-w-[110px]"
-                      title={`${page.sourceName} (p.${page.pageIndex + 1})`}
+                    <button
+                      type="button"
+                      onClick={() => openPageZoom(page, idx)}
+                      title="Inspect full-size sheet"
+                      className="text-[10px] uppercase px-1.5 py-0.5 border border-rule bg-surface text-ink hover:border-ink cursor-pointer"
                     >
-                      p.{page.pageIndex + 1}
-                    </span>
+                      ZOOM
+                    </button>
                   </div>
 
                   <button
@@ -516,7 +667,6 @@ export function PdfOrganizeTool() {
               EXPORT OPERATIONS
             </h3>
 
-            {/* Mode 1: Merge Selected */}
             <div className="space-y-2">
               <p className="font-ledger text-[11px] uppercase tracking-wider text-graphite">
                 1. MERGE SELECTED ({selectedPages.length} / {pages.length})
@@ -532,7 +682,6 @@ export function PdfOrganizeTool() {
               </button>
             </div>
 
-            {/* Mode 2: Extract Page Range */}
             <div className="border-t border-rule pt-4 space-y-2">
               <label
                 htmlFor="organize-range-input"
@@ -554,9 +703,7 @@ export function PdfOrganizeTool() {
                 placeholder={`e.g. 1-3, 5${pages.length >= 8 ? ', 8-10' : ''}`}
                 className="w-full px-3 py-2 border border-ink bg-paper font-ledger text-xs text-ink"
               />
-              {rangeError && (
-                <p className="font-ledger text-[11px] text-stamp">{rangeError}</p>
-              )}
+              {rangeError && <p className="font-ledger text-[11px] text-stamp">{rangeError}</p>}
               <button
                 id="organize-extract-range-btn"
                 type="button"
@@ -568,7 +715,6 @@ export function PdfOrganizeTool() {
               </button>
             </div>
 
-            {/* Mode 3: Split Every Page (.zip) */}
             <div className="border-t border-rule pt-4 space-y-2">
               <p className="font-ledger text-[11px] uppercase tracking-wider text-graphite">
                 3. BURST ALL PAGES
@@ -587,9 +733,53 @@ export function PdfOrganizeTool() {
         </div>
       )}
 
+      {/* High-Res Page Zoom Lightbox (Strict Editorial E-Ink: 0px radius, zero shadow/blur) */}
+      {zoom && (
+        <div
+          role="dialog"
+          aria-modal="true"
+          aria-label={zoom.title}
+          onClick={closeZoom}
+          className="fixed inset-0 z-50 bg-ink/70 p-4 sm:p-8 flex items-center justify-center"
+        >
+          <div
+            onClick={(e) => e.stopPropagation()}
+            className="w-full max-w-3xl max-h-[90vh] flex flex-col border border-ink bg-paper"
+          >
+            <div className="bg-surface border-b border-ink px-4 py-2.5 flex items-center justify-between gap-3">
+              <span className="font-ledger text-xs uppercase tracking-wider text-ink truncate">
+                {zoom.title}
+              </span>
+              <button
+                id="zoom-close-btn"
+                type="button"
+                onClick={closeZoom}
+                className="font-ledger text-xs uppercase px-2.5 py-1 border border-ink bg-paper text-ink hover:bg-ink hover:text-paper cursor-pointer"
+              >
+                CLOSE [ESC]
+              </button>
+            </div>
+            <div className="flex-1 overflow-auto p-4 bg-surface flex items-center justify-center">
+              {zoom.loading || !zoom.url ? (
+                <p className="font-ledger text-xs text-graphite py-12">RENDERING HIGH-RES SHEET...</p>
+              ) : (
+                <img
+                  src={zoom.url}
+                  alt={zoom.title}
+                  className="max-w-full max-h-[74vh] object-contain border border-ink bg-white"
+                />
+              )}
+            </div>
+          </div>
+        </div>
+      )}
+
       <ReceiptLedger
         items={receipts}
         zipFilename="paperbench-organized.zip"
+        currentTool="pdf-organize"
+        onRename={renameReceipt}
+        onSendToTool={onSendToTool}
         onClear={() => setReceipts([])}
       />
     </div>

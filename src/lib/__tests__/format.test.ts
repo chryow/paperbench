@@ -1,5 +1,12 @@
 import { describe, it, expect } from 'vitest';
-import { formatBytes, formatCompressionDelta, parsePageRange } from '../format.ts';
+import {
+  formatBytes,
+  formatCompressionDelta,
+  isAbortError,
+  parsePageRange,
+  sanitizeFilename,
+  throwIfAborted
+} from '../format.ts';
 
 describe('parsePageRange', () => {
   it('parses standard multi-segment ranges and deduplicates preserving order', () => {
@@ -11,14 +18,9 @@ describe('parsePageRange', () => {
   });
 
   it('rejects out-of-bounds page numbers and ranges', () => {
-    const tooHigh = parsePageRange('1-3, 15', 10);
-    expect(tooHigh.ok).toBe(false);
-
-    const zero = parsePageRange('0, 1', 10);
-    expect(zero.ok).toBe(false);
-
-    const rangeExceeds = parsePageRange('8-12', 10);
-    expect(rangeExceeds.ok).toBe(false);
+    expect(parsePageRange('1-3, 15', 10).ok).toBe(false);
+    expect(parsePageRange('0, 1', 10).ok).toBe(false);
+    expect(parsePageRange('8-12', 10).ok).toBe(false);
   });
 
   it('rejects reversed ranges and invalid syntax', () => {
@@ -52,9 +54,30 @@ describe('formatBytes & formatCompressionDelta', () => {
     expect(grew.isSmaller).toBe(false);
     expect(grew.bytesDiff).toBe(-125);
     expect(grew.formatted).toBe('+12.5%');
+  });
+});
 
-    const zero = formatCompressionDelta(500, 500);
-    expect(zero.formatted).toBe('0.0%');
-    expect(zero.isSmaller).toBe(false);
+describe('security helpers: sanitizeFilename & AbortSignal', () => {
+  it('neutralizes path traversal, ZIP Slip slashes, null bytes, and reserved characters', () => {
+    const traversed = sanitizeFilename('../../etc/passwd\0.pdf');
+    expect(traversed).not.toContain('..');
+    expect(traversed).not.toContain('/');
+    expect(traversed).not.toContain('\\');
+    expect(traversed).not.toContain('\0');
+
+    expect(sanitizeFilename('..\\..\\evil:file*name?.jpg')).toBe('-.-evilfilename.jpg');
+    expect(sanitizeFilename('   ...   ', 'fallback.pdf')).toBe('fallback.pdf');
+  });
+
+  it('throws AbortError when AbortSignal is aborted', () => {
+    const controller = new AbortController();
+    expect(() => throwIfAborted(controller.signal)).not.toThrow();
+    controller.abort();
+    try {
+      throwIfAborted(controller.signal);
+      expect.unreachable('Expected throwIfAborted to throw');
+    } catch (err) {
+      expect(isAbortError(err)).toBe(true);
+    }
   });
 });

@@ -20,4 +20,16 @@ export interface ProgressState {
   label: string;
   current: number;
   total: number;
+  cancellable?: boolean;
+}
+
+export interface HandoffFile {
+  id: string;
+  file: File;
+}
+
+export interface ToolProps {
+  handoff?: HandoffFile | null;
+  onConsumeHandoff?: () => void;
+  onSendToTool?: (target: ToolId, file: File) => void;
 }

@@ -1,4 +1,5 @@
 import JSZip from 'jszip';
+import { sanitizeFilename } from './format.ts';
 
 export interface ZipEntry {
   name: string;
@@ -6,10 +7,11 @@ export interface ZipEntry {
 }
 
 export function downloadBlob(blob: Blob, filename: string): void {
+  const safeFilename = sanitizeFilename(filename, 'paperbench-file');
   const url = URL.createObjectURL(blob);
   const anchor = document.createElement('a');
   anchor.href = url;
-  anchor.download = filename;
+  anchor.download = safeFilename;
   document.body.appendChild(anchor);
   anchor.click();
   anchor.remove();
@@ -23,15 +25,16 @@ export async function buildZipBlob(entries: ZipEntry[]): Promise<Blob> {
   const seenCounts = new Map<string, number>();
 
   for (const entry of entries) {
-    const count = seenCounts.get(entry.name) ?? 0;
-    seenCounts.set(entry.name, count + 1);
-    let safeName = entry.name;
+    const baseClean = sanitizeFilename(entry.name, 'file');
+    const count = seenCounts.get(baseClean) ?? 0;
+    seenCounts.set(baseClean, count + 1);
+    let safeName = baseClean;
     if (count > 0) {
-      const dot = entry.name.lastIndexOf('.');
+      const dot = baseClean.lastIndexOf('.');
       safeName =
         dot > 0
-          ? `${entry.name.slice(0, dot)}-${count + 1}${entry.name.slice(dot)}`
-          : `${entry.name}-${count + 1}`;
+          ? `${baseClean.slice(0, dot)}-${count + 1}${baseClean.slice(dot)}`
+          : `${baseClean}-${count + 1}`;
     }
     zip.file(safeName, entry.data);
   }

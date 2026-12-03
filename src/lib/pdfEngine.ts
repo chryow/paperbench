@@ -7,7 +7,7 @@ import {
   normalizeImageSourceBlob,
   type OutputImageFormat
 } from './imageEngine.ts';
-import { yieldToMain } from './format.ts';
+import { throwIfAborted, yieldToMain } from './format.ts';
 
 if (typeof window !== 'undefined' && pdfjsLib.GlobalWorkerOptions) {
   pdfjsLib.GlobalWorkerOptions.workerSrc = pdfWorkerUrl;
@@ -16,7 +16,7 @@ if (typeof window !== 'undefined' && pdfjsLib.GlobalWorkerOptions) {
 export class EncryptedPdfError extends Error {
   constructor(filename: string) {
     super(
-      `"${filename}" is encrypted or password-protected. PaperBench does not bypass PDF encryption — decrypt it first before processing.`
+      `"${filename}" is encrypted or password-protected. Provide the document password locally in RAM to unlock it, or use an unencrypted copy.`
     );
     this.name = 'EncryptedPdfError';
   }
@@ -38,6 +38,28 @@ export interface RasterizeCompressOptions {
   dpi: number;
   quality: number;
   grayscale: boolean;
+  password?: string;
+}
+
+export interface TargetSizeCompressOptions {
+  targetBytes: number;
+  grayscale: boolean;
+  password?: string;
+}
+
+export interface TargetSizeCompressResult {
+  bytes: Uint8Array;
+  pageCount: number;
+  usedMode: 'lossless' | 'rasterize';
+  chosenDpi?: number;
+  chosenQuality?: number;
+  metTarget: boolean;
+}
+
+export interface PdfMetadataAudit {
+  pageCount: number;
+  fields: Array<{ key: string; value: string }>;
+  hasAnyMetadata: boolean;
 }
 
 export type PdfPageSizePreset = 'fit' | 'a4' | 'letter';
@@ -53,6 +75,7 @@ export interface PdfToImagesOptions {
   quality: number;
   scale: number;
   pageIndices?: number[];
+  password?: string;
 }
 
 export interface RenderedPageImage {
@@ -79,7 +102,7 @@ export async function readFileAsBytes(file: File): Promise<Uint8Array> {
 }
 
 /**
- * Validates that a PDF can be loaded without a password. Throws EncryptedPdfError if encrypted.
+ * Loads an unencrypted PDF via pdf-lib. Throws EncryptedPdfError if password-protected.
  */
 export async function loadUnencryptedPdf(bytes: Uint8Array, filename: string): Promise<PDFDocument> {
   try {
@@ -95,11 +118,11 @@ export async function loadUnencryptedPdf(bytes: Uint8Array, filename: string): P
 
 export async function openPdfRenderer(
   bytes: Uint8Array,
-  filename = 'document.pdf'
+  filename = 'document.pdf',
+  password?: string
 ): Promise<PdfRenderHandle> {
-  // Always clone Uint8Array because pdf.js transfers the buffer to its Web Worker
   const copy = new Uint8Array(bytes);
-  const loadingTask = pdfjsLib.getDocument({ data: copy });
+  const loadingTask = pdfjsLib.getDocument({ data: copy, password: password || undefined });
   try {
     const doc = await loadingTask.promise;
     return {
@@ -125,7 +148,13 @@ export async function renderPdfPageToCanvas(
   pageNum1Based: number,
   scale: number,
   grayscale = false
-): Promise<{ canvas: HTMLCanvasElement; width: number; height: number; widthPt: number; heightPt: number }> {
+): Promise<{
+  canvas: HTMLCanvasElement;
+  width: number;
+  height: number;
+  widthPt: number;
+  heightPt: number;
+}> {
   const page = await handle.getPage(pageNum1Based);
   const baseViewport = page.getViewport({ scale: 1 });
   const viewport = page.getViewport({ scale });
@@ -176,19 +205,46 @@ export async function renderPdfThumbnailBlobUrl(
   return URL.createObjectURL(blob);
 }
 
-/**
- * Merges / builds a single PDF from any sequence of pages across one or more source PDFs,
- * applying per-page 90° rotation deltas. Yields periodically to keep UI responsive.
- */
+export async function renderPdfHighResPreviewUrl(
+  bytes: Uint8Array,
+  pageIndex0Based: number,
+  rotationDelta = 0
+): Promise<string> {
+  const handle = await openPdfRenderer(bytes);
+  try {
+    const { canvas } = await renderPdfPageToCanvas(handle, pageIndex0Based + 1, 1.8, false);
+    if (rotationDelta % 360 === 0) {
+      const blob = await canvasToBlob(canvas, 'image/png');
+      return URL.createObjectURL(blob);
+    }
+    const rot = ((rotationDelta % 360) + 360) % 360;
+    const swapped = rot === 90 || rot === 270;
+    const outCanvas = document.createElement('canvas');
+    outCanvas.width = swapped ? canvas.height : canvas.width;
+    outCanvas.height = swapped ? canvas.width : canvas.height;
+    const ctx = outCanvas.getContext('2d');
+    if (!ctx) throw new Error('Canvas unavailable.');
+    ctx.translate(outCanvas.width / 2, outCanvas.height / 2);
+    ctx.rotate((rot * Math.PI) / 180);
+    ctx.drawImage(canvas, -canvas.width / 2, -canvas.height / 2);
+    const blob = await canvasToBlob(outCanvas, 'image/png');
+    return URL.createObjectURL(blob);
+  } finally {
+    await handle.destroy();
+  }
+}
+
 export async function buildPdfFromPagePlan(
   sourcesById: Map<string, Uint8Array>,
   plan: OrganizePagePlanItem[],
-  onProgress?: (current: number, total: number) => void
+  onProgress?: (current: number, total: number) => void,
+  signal?: AbortSignal
 ): Promise<Uint8Array> {
   const out = await PDFDocument.create();
   const loadedDocs = new Map<string, PDFDocument>();
 
   for (let i = 0; i < plan.length; i += 1) {
+    throwIfAborted(signal);
     const item = plan[i];
     let srcDoc = loadedDocs.get(item.sourceId);
     if (!srcDoc) {
@@ -209,22 +265,22 @@ export async function buildPdfFromPagePlan(
     if ((i + 1) % 6 === 0) await yieldToMain();
   }
 
+  throwIfAborted(signal);
   return out.save({ useObjectStreams: true });
 }
 
-/**
- * Splits every page in the plan into an individual 1-page PDF byte array.
- */
 export async function splitPlanIntoSinglePagePdfs(
   sourcesById: Map<string, Uint8Array>,
   plan: OrganizePagePlanItem[],
   baseFilename: string,
-  onProgress?: (current: number, total: number) => void
+  onProgress?: (current: number, total: number) => void,
+  signal?: AbortSignal
 ): Promise<Array<{ name: string; bytes: Uint8Array }>> {
   const loadedDocs = new Map<string, PDFDocument>();
   const results: Array<{ name: string; bytes: Uint8Array }> = [];
 
   for (let i = 0; i < plan.length; i += 1) {
+    throwIfAborted(signal);
     const item = plan[i];
     let srcDoc = loadedDocs.get(item.sourceId);
     if (!srcDoc) {
@@ -252,14 +308,37 @@ export async function splitPlanIntoSinglePagePdfs(
   return results;
 }
 
-/**
- * Mode 1: Lossless structure repack — keeps vector text crisp and selectable,
- * strips document metadata, and enables object stream compression.
- */
+export async function inspectPdfMetadata(
+  bytes: Uint8Array,
+  filename = 'document.pdf'
+): Promise<PdfMetadataAudit> {
+  const doc = await loadUnencryptedPdf(bytes, filename);
+  const candidates: Array<[string, string | undefined]> = [
+    ['Title', doc.getTitle()],
+    ['Author', doc.getAuthor()],
+    ['Subject', doc.getSubject()],
+    ['Keywords', doc.getKeywords()],
+    ['Creator', doc.getCreator()],
+    ['Producer', doc.getProducer()],
+    ['Creation Date', doc.getCreationDate()?.toISOString()],
+    ['Modification Date', doc.getModificationDate()?.toISOString()]
+  ];
+  const fields = candidates
+    .filter(([, val]) => Boolean(val && val.trim()))
+    .map(([key, value]) => ({ key, value: value!.trim() }));
+
+  return {
+    pageCount: doc.getPageCount(),
+    fields,
+    hasAnyMetadata: fields.length > 0
+  };
+}
+
 export async function compressPdfLossless(
   bytes: Uint8Array,
   filename = 'document.pdf',
-  onProgress?: (current: number, total: number) => void
+  onProgress?: (current: number, total: number) => void,
+  signal?: AbortSignal
 ): Promise<{ bytes: Uint8Array; pageCount: number }> {
   const src = await loadUnencryptedPdf(bytes, filename);
   const pageCount = src.getPageCount();
@@ -267,6 +346,7 @@ export async function compressPdfLossless(
   const indices = src.getPageIndices();
 
   for (let i = 0; i < indices.length; i += 1) {
+    throwIfAborted(signal);
     const [copied] = await cleanDoc.copyPages(src, [indices[i]]);
     cleanDoc.addPage(copied);
     onProgress?.(i + 1, pageCount);
@@ -279,28 +359,30 @@ export async function compressPdfLossless(
   cleanDoc.setKeywords([]);
   cleanDoc.setCreator('');
   cleanDoc.setProducer('');
+  const epoch = new Date(0);
+  cleanDoc.setCreationDate(epoch);
+  cleanDoc.setModificationDate(epoch);
 
+  throwIfAborted(signal);
   const outBytes = await cleanDoc.save({ useObjectStreams: true, addDefaultPage: false });
   return { bytes: outBytes, pageCount };
 }
 
-/**
- * Mode 2: Rasterize pages via pdfjs-dist -> <canvas> -> JPEG -> fresh pdf-lib document.
- * Processes sequentially page-by-page with main-thread yields so 50+ page documents stay responsive.
- */
 export async function compressPdfRasterize(
   bytes: Uint8Array,
   options: RasterizeCompressOptions,
   filename = 'document.pdf',
-  onProgress?: (current: number, total: number) => void
+  onProgress?: (current: number, total: number) => void,
+  signal?: AbortSignal
 ): Promise<{ bytes: Uint8Array; pageCount: number }> {
-  const handle = await openPdfRenderer(bytes, filename);
+  const handle = await openPdfRenderer(bytes, filename, options.password);
   const outDoc = await PDFDocument.create();
   const scale = Math.max(0.5, options.dpi / 72);
 
   try {
     const total = handle.numPages;
     for (let i = 1; i <= total; i += 1) {
+      throwIfAborted(signal);
       const { canvas, widthPt, heightPt } = await renderPdfPageToCanvas(
         handle,
         i,
@@ -318,6 +400,7 @@ export async function compressPdfRasterize(
       await yieldToMain();
     }
 
+    throwIfAborted(signal);
     const outBytes = await outDoc.save({ useObjectStreams: true });
     return { bytes: outBytes, pageCount: handle.numPages };
   } finally {
@@ -325,21 +408,145 @@ export async function compressPdfRasterize(
   }
 }
 
+/**
+ * Automatically selects the highest-quality (DPI, JPEG quality) tier that fits under `targetBytes`.
+ * Tries lossless structure repack first if the PDF is unencrypted.
+ */
+export async function compressPdfToTargetSize(
+  bytes: Uint8Array,
+  options: TargetSizeCompressOptions,
+  filename = 'document.pdf',
+  onProgress?: (current: number, total: number, status?: string) => void,
+  signal?: AbortSignal
+): Promise<TargetSizeCompressResult> {
+  throwIfAborted(signal);
+
+  // Step 1: Try lossless repack if unencrypted
+  if (!options.password) {
+    try {
+      onProgress?.(0, 1, 'TESTING LOSSLESS STRUCTURE REPACK...');
+      const lossless = await compressPdfLossless(bytes, filename, undefined, signal);
+      if (lossless.bytes.byteLength <= options.targetBytes) {
+        return {
+          bytes: lossless.bytes,
+          pageCount: lossless.pageCount,
+          usedMode: 'lossless',
+          metTarget: true
+        };
+      }
+    } catch (err) {
+      if (!(err instanceof EncryptedPdfError)) throw err;
+    }
+  }
+
+  // Step 2: Sample up to 3 representative pages across ordered quality tiers (highest -> smallest)
+  const tiers: Array<{ dpi: number; quality: number }> = [
+    { dpi: 150, quality: 0.78 },
+    { dpi: 150, quality: 0.62 },
+    { dpi: 120, quality: 0.65 },
+    { dpi: 110, quality: 0.56 },
+    { dpi: 96, quality: 0.5 },
+    { dpi: 85, quality: 0.44 },
+    { dpi: 72, quality: 0.36 }
+  ];
+
+  const handle = await openPdfRenderer(bytes, filename, options.password);
+  let chosen = tiers[tiers.length - 1];
+
+  try {
+    const total = handle.numPages;
+    const samplePages = Array.from(
+      new Set([1, Math.max(1, Math.ceil(total / 2)), total])
+    );
+
+    // Binary search over tiers [0 .. tiers.length - 1] to find highest quality fitting budget
+    let low = 0;
+    let high = tiers.length - 1;
+    let bestIdx = tiers.length - 1;
+
+    while (low <= high) {
+      throwIfAborted(signal);
+      const mid = Math.floor((low + high) / 2);
+      const tier = tiers[mid];
+      onProgress?.(0, total, `CALIBRATING TARGET FIT (${tier.dpi} DPI · Q${Math.round(tier.quality * 100)})...`);
+
+      let sampleSum = 0;
+      for (const pNum of samplePages) {
+        throwIfAborted(signal);
+        const { canvas } = await renderPdfPageToCanvas(
+          handle,
+          pNum,
+          tier.dpi / 72,
+          options.grayscale
+        );
+        const blob = await canvasToBlob(canvas, 'image/jpeg', tier.quality);
+        sampleSum += blob.size;
+      }
+
+      const avgPageBytes = sampleSum / samplePages.length;
+      const estimatedPdfBytes = avgPageBytes * total * 1.07 + 4096;
+
+      if (estimatedPdfBytes <= options.targetBytes) {
+        bestIdx = mid;
+        high = mid - 1; // Try higher quality
+      } else {
+        low = mid + 1; // Need stronger compression
+      }
+      await yieldToMain();
+    }
+
+    chosen = tiers[bestIdx];
+  } finally {
+    await handle.destroy();
+  }
+
+  // Step 3: Full rasterize pass at chosen tier
+  const result = await compressPdfRasterize(
+    bytes,
+    {
+      dpi: chosen.dpi,
+      quality: chosen.quality,
+      grayscale: options.grayscale,
+      password: options.password
+    },
+    filename,
+    (current, total) =>
+      onProgress?.(
+        current,
+        total,
+        `TARGET-FIT (${chosen.dpi} DPI · Q${Math.round(chosen.quality * 100)}) · PAGE ${current} / ${total}`
+      ),
+    signal
+  );
+
+  return {
+    bytes: result.bytes,
+    pageCount: result.pageCount,
+    usedMode: 'rasterize',
+    chosenDpi: chosen.dpi,
+    chosenQuality: chosen.quality,
+    metTarget: result.bytes.byteLength <= options.targetBytes
+  };
+}
+
 export async function compileImagesToPdf(
   files: File[],
   options: ImagesToPdfOptions,
-  onProgress?: (current: number, total: number, status?: string) => void
+  onProgress?: (current: number, total: number, status?: string) => void,
+  signal?: AbortSignal
 ): Promise<Uint8Array> {
   const doc = await PDFDocument.create();
   const marginPt = MARGIN_POINTS[options.margin];
 
   for (let i = 0; i < files.length; i += 1) {
+    throwIfAborted(signal);
     const file = files[i];
     onProgress?.(i, files.length, `PROCESSING ${file.name.toUpperCase()}...`);
 
     const sourceBlob = await normalizeImageSourceBlob(file, (msg) =>
       onProgress?.(i, files.length, msg)
     );
+    throwIfAborted(signal);
 
     let embedded;
     if (sourceBlob.type === 'image/jpeg') {
@@ -392,6 +599,7 @@ export async function compileImagesToPdf(
     await yieldToMain();
   }
 
+  throwIfAborted(signal);
   return doc.save({ useObjectStreams: true });
 }
 
@@ -399,9 +607,10 @@ export async function renderPdfToImages(
   bytes: Uint8Array,
   options: PdfToImagesOptions,
   filename = 'document.pdf',
-  onProgress?: (current: number, total: number) => void
+  onProgress?: (current: number, total: number) => void,
+  signal?: AbortSignal
 ): Promise<RenderedPageImage[]> {
-  const handle = await openPdfRenderer(bytes, filename);
+  const handle = await openPdfRenderer(bytes, filename, options.password);
   try {
     const indices =
       options.pageIndices && options.pageIndices.length > 0
@@ -410,6 +619,7 @@ export async function renderPdfToImages(
 
     const results: RenderedPageImage[] = [];
     for (let i = 0; i < indices.length; i += 1) {
+      throwIfAborted(signal);
       const pageNumber = indices[i] + 1;
       const { canvas, width, height } = await renderPdfPageToCanvas(
         handle,

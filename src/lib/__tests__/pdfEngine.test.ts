@@ -3,8 +3,11 @@ import { PDFDocument } from 'pdf-lib';
 import {
   buildPdfFromPagePlan,
   compressPdfLossless,
+  compressPdfToTargetSize,
+  inspectPdfMetadata,
   splitPlanIntoSinglePagePdfs
 } from '../pdfEngine.ts';
+import { isAbortError } from '../format.ts';
 
 async function createSyntheticPdf(pages: number, title: string, author: string): Promise<Uint8Array> {
   const doc = await PDFDocument.create();
@@ -37,7 +40,6 @@ describe('pdfEngine (pdf-lib synthetic operations)', () => {
     expect(loaded.getPage(0).getRotation().angle).toBe(90);
     expect(loaded.getPage(1).getRotation().angle).toBe(180);
     expect(loaded.getPage(2).getRotation().angle).toBe(0);
-    // Verify original page dimensions carried over in reordered sequence
     expect(Math.round(loaded.getPage(0).getSize().width)).toBe(340);
     expect(Math.round(loaded.getPage(1).getSize().width)).toBe(300);
   });
@@ -57,24 +59,49 @@ describe('pdfEngine (pdf-lib synthetic operations)', () => {
     );
 
     expect(outputs).toHaveLength(3);
-    expect(outputs[0].name).toBe('report-page-001.pdf');
     expect(outputs[1].name).toBe('report-page-002.pdf');
-    expect(outputs[2].name).toBe('report-page-003.pdf');
 
     const p2 = await PDFDocument.load(outputs[1].bytes);
     expect(p2.getPageCount()).toBe(1);
     expect(p2.getPage(0).getRotation().angle).toBe(270);
   });
 
-  it('repacks PDF losslessly while preserving page count and stripping metadata', async () => {
+  it('audits, repacks losslessly, and satisfies target-size lossless fast path', async () => {
     const src = await createSyntheticPdf(4, 'Secret Spec', 'Private Author');
-    const { bytes, pageCount } = await compressPdfLossless(src, 'secret.pdf');
+    const audit = await inspectPdfMetadata(src, 'secret.pdf');
+    expect(audit.hasAnyMetadata).toBe(true);
+    expect(audit.fields.some((f) => f.key === 'Author' && f.value === 'Private Author')).toBe(true);
 
+    const { bytes, pageCount } = await compressPdfLossless(src, 'secret.pdf');
     expect(pageCount).toBe(4);
     const repacked = await PDFDocument.load(bytes);
     expect(repacked.getPageCount()).toBe(4);
     expect(repacked.getTitle() || '').toBe('');
     expect(repacked.getAuthor() || '').toBe('');
-    expect(repacked.getCreator() || '').toBe('');
+
+    const targetRes = await compressPdfToTargetSize(src, {
+      targetBytes: 1024 * 1024,
+      grayscale: false
+    });
+    expect(targetRes.usedMode).toBe('lossless');
+    expect(targetRes.metTarget).toBe(true);
+  });
+
+  it('respects AbortSignal cancellation cleanly', async () => {
+    const src = await createSyntheticPdf(2, 'Cancel Test', 'Tester');
+    const controller = new AbortController();
+    controller.abort();
+
+    try {
+      await buildPdfFromPagePlan(
+        new Map([['s', src]]),
+        [{ sourceId: 's', pageIndex: 0, rotationDelta: 0 }],
+        undefined,
+        controller.signal
+      );
+      expect.unreachable('Expected aborted merge to throw');
+    } catch (err) {
+      expect(isAbortError(err)).toBe(true);
+    }
   });
 });

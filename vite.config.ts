@@ -10,13 +10,28 @@ export default defineConfig({
     VitePWA({
       registerType: 'autoUpdate',
       manifest: false, // Served cleanly from public/manifest.webmanifest
-      includeAssets: ['icon.svg', 'manifest.webmanifest'],
+      includeAssets: ['icon.svg', 'icon-192.png', 'icon-512.png', 'apple-touch-icon.png', 'manifest.webmanifest'],
       workbox: {
         globPatterns: ['**/*.{js,mjs,css,html,ico,png,svg,webmanifest,wasm}'],
-        maximumFileSizeToCacheInBytes: 6 * 1024 * 1024,
+        // Keep the 3.2 MB HEIC WASM decoder out of initial SW precache; cache on first use instead
+        globIgnores: ['**/heic-to-*.js'],
+        maximumFileSizeToCacheInBytes: 4 * 1024 * 1024,
         cleanupOutdatedCaches: true,
         clientsClaim: true,
-        skipWaiting: true
+        skipWaiting: true,
+        runtimeCaching: [
+          {
+            urlPattern: /\/assets\/heic-to-.*\.js$/i,
+            handler: 'CacheFirst',
+            options: {
+              cacheName: 'paperbench-heic-decoder',
+              expiration: {
+                maxEntries: 2,
+                maxAgeSeconds: 60 * 60 * 24 * 90
+              }
+            }
+          }
+        ]
       }
     })
   ],

@@ -1,5 +1,5 @@
-import { useEffect, useState } from 'react';
-import type { ToolId } from './types.ts';
+import { useCallback, useEffect, useState } from 'react';
+import type { HandoffFile, ToolId } from './types.ts';
 import { PdfOrganizeTool } from './components/tools/PdfOrganizeTool.tsx';
 import { PdfCompressTool } from './components/tools/PdfCompressTool.tsx';
 import { PdfImagesTool } from './components/tools/PdfImagesTool.tsx';
@@ -9,6 +9,11 @@ import { ExifStripTool } from './components/tools/ExifStripTool.tsx';
 interface ToolTab {
   id: ToolId;
   label: string;
+}
+
+interface BeforeInstallPromptEvent extends Event {
+  prompt: () => Promise<void>;
+  userChoice: Promise<{ outcome: 'accepted' | 'dismissed' }>;
 }
 
 const TOOL_TABS: ToolTab[] = [
@@ -29,15 +34,27 @@ export default function App() {
   const [isOnline, setIsOnline] = useState<boolean>(() =>
     typeof navigator !== 'undefined' ? navigator.onLine : true
   );
+  const [installPrompt, setInstallPrompt] = useState<BeforeInstallPromptEvent | null>(null);
+  const [handoff, setHandoff] = useState<{ target: ToolId; payload: HandoffFile } | null>(null);
 
   useEffect(() => {
     const onOnline = () => setIsOnline(true);
     const onOffline = () => setIsOnline(false);
+    const onInstallPrompt = (e: Event) => {
+      e.preventDefault();
+      setInstallPrompt(e as BeforeInstallPromptEvent);
+    };
+    const onInstalled = () => setInstallPrompt(null);
+
     window.addEventListener('online', onOnline);
     window.addEventListener('offline', onOffline);
+    window.addEventListener('beforeinstallprompt', onInstallPrompt);
+    window.addEventListener('appinstalled', onInstalled);
     return () => {
       window.removeEventListener('online', onOnline);
       window.removeEventListener('offline', onOffline);
+      window.removeEventListener('beforeinstallprompt', onInstallPrompt);
+      window.removeEventListener('appinstalled', onInstalled);
     };
   }, []);
 
@@ -47,12 +64,33 @@ export default function App() {
     return () => window.removeEventListener('hashchange', onHashChange);
   }, []);
 
-  const selectTool = (id: ToolId) => {
+  const selectTool = useCallback((id: ToolId) => {
     setActiveTool(id);
     if (window.location.hash !== `#${id}`) {
       window.history.replaceState(null, '', `#${id}`);
     }
+  }, []);
+
+  const handleSendToTool = useCallback(
+    (target: ToolId, file: File) => {
+      setHandoff({ target, payload: { id: crypto.randomUUID(), file } });
+      selectTool(target);
+    },
+    [selectTool]
+  );
+
+  const handleConsumeHandoff = useCallback(() => {
+    setHandoff(null);
+  }, []);
+
+  const handleInstallClick = async () => {
+    if (!installPrompt) return;
+    await installPrompt.prompt();
+    const choice = await installPrompt.userChoice;
+    if (choice.outcome === 'accepted') setInstallPrompt(null);
   };
+
+  const activeHandoff = handoff?.target === activeTool ? handoff.payload : null;
 
   return (
     <div className="min-h-screen flex flex-col bg-paper text-ink">
@@ -68,27 +106,37 @@ export default function App() {
             </p>
           </div>
 
-          <div
-            id="local-status-stamp"
-            role="status"
-            aria-live="polite"
-            className="font-ledger text-[11px] uppercase tracking-wider px-2.5 py-1.5 border border-ink bg-paper text-ink inline-flex items-center gap-1.5"
-          >
-            <span>[</span>
-            <span className="text-stamp leading-none" aria-hidden="true">●</span>
-            <span>
-              {isOnline ? 'LOCAL ENGINE · 0 BYTES UPLOADED' : 'OFFLINE READY'}
-            </span>
-            <span>]</span>
+          <div className="flex flex-wrap items-center gap-2">
+            {installPrompt && (
+              <button
+                id="pwa-install-btn"
+                type="button"
+                onClick={handleInstallClick}
+                className="font-ledger text-[11px] uppercase tracking-wider px-2.5 py-1.5 border border-ink bg-ink text-paper hover:bg-paper hover:text-ink cursor-pointer"
+              >
+                INSTALL APP
+              </button>
+            )}
+
+            <div
+              id="local-status-stamp"
+              role="status"
+              aria-live="polite"
+              className="font-ledger text-[11px] uppercase tracking-wider px-2.5 py-1.5 border border-ink bg-paper text-ink inline-flex items-center gap-1.5"
+            >
+              <span>[</span>
+              <span className="text-stamp leading-none" aria-hidden="true">●</span>
+              <span>
+                {isOnline ? 'LOCAL ENGINE · 0 BYTES UPLOADED' : 'OFFLINE READY'}
+              </span>
+              <span>]</span>
+            </div>
           </div>
         </div>
       </header>
 
       {/* Tool Navigation Rail */}
-      <nav
-        aria-label="PaperBench Tools"
-        className="bg-surface border-b border-ink"
-      >
+      <nav aria-label="PaperBench Tools" className="bg-surface border-b border-ink">
         <div className="max-w-6xl mx-auto px-4 sm:px-6 py-3 flex flex-wrap gap-2">
           {TOOL_TABS.map((tab) => {
             const isActive = activeTool === tab.id;
@@ -115,11 +163,41 @@ export default function App() {
 
       {/* Active Workbench Main */}
       <main className="flex-1 max-w-6xl w-full mx-auto px-4 sm:px-6 py-7">
-        {activeTool === 'pdf-organize' && <PdfOrganizeTool />}
-        {activeTool === 'pdf-compress' && <PdfCompressTool />}
-        {activeTool === 'pdf-images' && <PdfImagesTool />}
-        {activeTool === 'image-convert' && <ImageConvertTool />}
-        {activeTool === 'exif-strip' && <ExifStripTool />}
+        {activeTool === 'pdf-organize' && (
+          <PdfOrganizeTool
+            handoff={activeHandoff}
+            onConsumeHandoff={handleConsumeHandoff}
+            onSendToTool={handleSendToTool}
+          />
+        )}
+        {activeTool === 'pdf-compress' && (
+          <PdfCompressTool
+            handoff={activeHandoff}
+            onConsumeHandoff={handleConsumeHandoff}
+            onSendToTool={handleSendToTool}
+          />
+        )}
+        {activeTool === 'pdf-images' && (
+          <PdfImagesTool
+            handoff={activeHandoff}
+            onConsumeHandoff={handleConsumeHandoff}
+            onSendToTool={handleSendToTool}
+          />
+        )}
+        {activeTool === 'image-convert' && (
+          <ImageConvertTool
+            handoff={activeHandoff}
+            onConsumeHandoff={handleConsumeHandoff}
+            onSendToTool={handleSendToTool}
+          />
+        )}
+        {activeTool === 'exif-strip' && (
+          <ExifStripTool
+            handoff={activeHandoff}
+            onConsumeHandoff={handleConsumeHandoff}
+            onSendToTool={handleSendToTool}
+          />
+        )}
       </main>
 
       {/* Footer */}
