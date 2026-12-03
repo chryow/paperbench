@@ -1,0 +1,91 @@
+@import "tailwindcss";
+
+@theme {
+  /* Strict Editorial E-Ink Color Tokens */
+  --color-paper: #F7F5F0;
+  --color-surface: #EFECE6;
+  --color-ink: #1A1A1A;
+  --color-graphite: #6B6A65;
+  --color-rule: #D4D0C8;
+  --color-stamp: #B84A39;
+
+  /* Editorial E-Ink Typography */
+  --font-serif: Georgia, "Times New Roman", Times, serif;
+  --font-sans: -apple-system, BlinkMacSystemFont, "Segoe UI", Helvetica, Arial, sans-serif;
+  --font-mono: "Cascadia Mono", "IBM Plex Mono", Consolas, ui-monospace, SFMono-Regular, Menlo, monospace;
+
+  /* Enforce 0px corners across all Tailwind radius utilities */
+  --radius-xs: 0px;
+  --radius-sm: 0px;
+  --radius-md: 0px;
+  --radius-lg: 0px;
+  --radius-xl: 0px;
+  --radius-2xl: 0px;
+  --radius-3xl: 0px;
+  --radius-full: 0px;
+}
+
+@layer base {
+  *,
+  *::before,
+  *::after {
+    border-radius: 0px !important;
+    box-shadow: none !important;
+  }
+
+  html,
+  body {
+    margin: 0;
+    padding: 0;
+    min-height: 100%;
+    background-color: #F7F5F0;
+    color: #1A1A1A;
+    font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Helvetica, Arial, sans-serif;
+    font-size: 14px;
+    line-height: 1.5;
+  }
+
+  :focus-visible {
+    outline: 2px solid #B84A39;
+    outline-offset: 2px;
+  }
+
+  /* E-Ink sharp range input */
+  input[type='range'] {
+    -webkit-appearance: none;
+    appearance: none;
+    width: 100%;
+    height: 2px;
+    background: #1A1A1A;
+    cursor: pointer;
+  }
+
+  input[type='range']::-webkit-slider-thumb {
+    -webkit-appearance: none;
+    appearance: none;
+    width: 14px;
+    height: 14px;
+    background: #F7F5F0;
+    border: 2px solid #1A1A1A;
+    cursor: pointer;
+  }
+
+  input[type='range']::-webkit-slider-thumb:hover {
+    background: #B84A39;
+    border-color: #1A1A1A;
+  }
+
+  input[type='range']::-moz-range-thumb {
+    width: 14px;
+    height: 14px;
+    background: #F7F5F0;
+    border: 2px solid #1A1A1A;
+    border-radius: 0px;
+    cursor: pointer;
+  }
+}
+
+.font-ledger {
+  font-family: "Cascadia Mono", "IBM Plex Mono", Consolas, ui-monospace, SFMono-Regular, Menlo, monospace;
+  font-variant-numeric: tabular-nums;
+}
